@@ -5,95 +5,85 @@
 
 `src/wanusage/__init__.py` is the single application version source. Hatch reads
 it for package metadata, and the CLI reads it for `--version`. Saving files,
-testing, building, and attempting a push do not change the version. There is no
-separate platform build identifier in this project.
+testing, building, and pushing do not change the version. There is no separate
+platform build identifier in this project.
 
-Install the local Git hooks and merge driver after cloning or creating the
-virtual environment:
+## Branch-per-change workflow
 
-```bash
+Every change is made on its own branch and reaches `main` only through a pull
+request. GitHub branch protection requires a pull request for `main` and blocks force pushes and deletion; the repository administrator can bypass it in an emergency. The local `pre-commit` hook refuses ordinary commits on
+`main` and the `pre-push` hook refuses pushes that update or delete it.
+
+## Clone setup
+
+Install the hooks once per clone (the script uses only the standard library):
+
+```sh
 .venv/bin/python scripts/versioning.py install
 ```
 
-The installer uses `origin` and `main` by default; `--remote NAME --primary BRANCH`
-selects a different publication destination. Each branch's upstream selects its
-remote branch; otherwise its own branch name is used. Installation is repeatable.
-It refuses existing unrelated hooks, a custom `core.hooksPath`, or a conflicting
-merge driver rather than overwriting them. Reinstall after moving the checkout
-or changing its Python environment. Linked worktrees share the installed hooks;
-the hooks locate the script in the active checkout.
+This installs `pre-commit`, `pre-merge-commit`, `post-commit`, and `pre-push` hooks and
+the `wanusage-version` merge driver named in `.gitattributes`. Installation is repeatable. It
+upgrades hooks left by the earlier batch-versioning workflow, including its message
+hooks and any managed `core.hooksPath`, and refuses to replace unrelated hooks.
+Reinstall after cloning, moving the checkout, or recreating the virtual environment.
+The baseline is `origin/main`; `git config appVersioning.remote NAME` and
+`git config appVersioning.primary BRANCH` select others.
 
-The first nonempty commit on main increments patch once. More commits keep that
-version until their batch is successfully pushed to its designated remote branch.
-The next commit then starts another patch batch. Failed pushes, tag pushes, and
-pushes to another branch leave the batch open. The hook queries the remote at
-commit time, so commits require remote access. If publication objects are missing,
-fetch and retry; if history diverged, fetch and merge or rebase before committing.
-No push wrapper is required, and installation never pushes anything.
+## Version rules
 
-Unknown branches use patch batches, including branches whose names contain
-`feature`. Explicitly classify a genuine new feature before its first commit:
+| Event | Version |
+| --- | --- |
+| First nonempty commit on a new branch | One patch above `origin/main`, such as `1.4.2` to `1.4.3` |
+| More commits and pushes on the same branch or PR | Keep the branch's version |
+| Branch classified as minor | One minor above `origin/main`, such as `1.4.2` to `1.5.0` |
+| `main` moves past the branch and is merged in | A fresh increment above the new `main` |
+| Pull request merged into `main`, by any method | Keeps the branch's version; no extra bump |
+| Empty commit, amend, or rebase replay | No new increment |
+| Major change | Only on the maintainer's explicit request, with the override below |
 
-```bash
-git switch -c codex/my-feature
-.venv/bin/python scripts/versioning.py classify feature
+Branch names never choose the increment; every branch is a patch unless classified:
+
+```sh
+.venv/bin/python scripts/versioning.py kind minor   # alias: classify feature
+.venv/bin/python scripts/versioning.py kind patch   # alias: classify fix
 ```
 
-That feature receives one minor increment, with patch reset to zero. Its later
-commits share the version until publication. Follow-up fixes to the same feature
-or PR receive patch increments per successful push batch. To classify a repair:
+Classify before the first commit, or later: when the branch already has commits, the
+command stages the new version for you to commit. Raising a patch branch to minor
+works at any time. Returning a minor branch to patch needs the manual override.
+Fetch `origin` before starting a branch so the baseline is current.
 
-```bash
-.venv/bin/python scripts/versioning.py classify fix
+## Keeping a pull request current
+
+The `Version check` workflow requires each pull request's version to be above its base
+branch (Dependabot pull requests are exempt). When another pull request merges first:
+
+```sh
+git fetch origin
+git merge origin/main
+git commit --no-edit   # only when the hook says it staged a new version
+git push
 ```
 
-Classification does not edit the version. Local configuration stores the branch's
-identity and intent; `WANUsage-Versioning` commit trailers preserve its allocations
-through clones, amendments, rebases, and branch recreation. Keep those trailers
-when editing commit messages. Local branch renames retain their configuration.
-For a renamed branch cloned without that configuration, use `classify fix` to
-continue its existing release. If a separate genuine feature inherits another
-feature's metadata, use `classify feature --new-feature` to explicitly allocate a
-new minor. This flag is also the deliberate way to start separate feature work
-on an existing branch; do not use it for PR repairs.
+Git does not reread the index for merge commits, so when a merge needs a new version
+the `pre-merge-commit` hook stages it and stops; `git commit --no-edit` completes the
+merge. A merge that stopped on conflicts receives its version when you commit it.
+After a rebase, run `kind patch` (or `kind minor`) and commit the staged version.
+GitHub's "Update branch" button bypasses the hooks, so update locally instead.
 
-To correct classification before the first successful commit, rerun `classify`
-with the correct kind. If an aborted commit already staged a version, restore
-only its numeric assignment to the HEAD value in both the index and working file
-before retrying; preserve other staged and unstaged edits. A successful feature
-allocation remains allocated even if its branch is subsequently classified as a
-fix. To correct an already committed mistaken allocation, reconcile that version
-and its commit metadata explicitly before publication; classification alone does
-not rewrite history.
+## Overrides
 
-The hooks preserve unrelated staged and unstaged source edits and respect
-selected-file commits and `GIT_INDEX_FILE`. A conflicting unstaged version edit
-stops the commit. A rejected commit can be retried without consuming another
-increment. If a selected-file or alternate-index commit leaves an older version
-in the original index while the working version matches HEAD, the next commit
-reconciles that assignment while preserving the remaining staged source edits.
-Empty commits do not introduce version changes. Amend only unpublished
-commits; rebases replay their existing allocations. Compatible merges retain the
-highest incoming or main version, including fast-forwards, and leave genuine
-non-version conflicts for normal resolution. Version numbers identify batches;
-concurrent branches can share the same number.
+For an explicitly requested major release, edit and stage the version, then commit
+with `git -c appVersioning.manual=true commit ...`. The override commits the staged
+version exactly; later commits on that branch keep it. For a one-off emergency,
+`git -c appVersioning.allowPrimary=true commit` or `... push` permits a commit on, or
+push to, `main`. Use neither to silence an error you have not understood.
 
-A major increment requires explicit authorization. After that authorization,
-edit only `__version__`, stage the intended changes, and apply a one-command
-override:
+## Limits
 
-```bash
-WANUSAGE_ALLOW_MAJOR=1 git commit -m "Release the explicitly requested major version"
-```
-
-Normal commits reject manual major edits and unexpected manual minor/patch edits.
-A conflicting merge across different majors requires manual resolution to the higher version
-and the same explicitly authorized one-command override. Neither path permits a
-downgrade. No override changes a platform build identifier.
-
-Hooks are clone-local and can be bypassed. They do not enforce this policy in
-GitHub web edits, other clones, or CI-created commits. Detached commits, custom
-hook paths, explicit remote push refspecs, and nonstandard fetch mappings require
-manual integration; the default installer/hooks stop with recovery instructions.
-Repository CI exercises the installed workflow in temporary repositories against
-a local bare remote; it does not push test branches to the hosted repository.
+Hooks are clone-local and can be bypassed with `--no-verify`. They do not run for
+GitHub web edits or CI-created commits. Concurrent pull requests can hold the same
+version until one merges; the version check then requires the other to update.
+Selected-path commits and alternate indexes are supported, and unrelated unstaged
+edits in the version file are preserved.
